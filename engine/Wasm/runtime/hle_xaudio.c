@@ -879,6 +879,7 @@ static void ac_init(CPU* c)
     /* Initialize(mode, flags, REFERENCE_TIME duration, REFERENCE_TIME period, format, session): on x86 each 64-bit
        time takes two stack slots */
     uint64_t dur = RT_G32 ? (uint32_t)A4 | (uint64_t)(uint32_t)ARG(5) << 32 : A4, fmt = RT_G32 ? ARG(8) : ARG(6);
+    ADBG("[adbg] IAudioClient::Initialize mode=%u flags=%x dur=%llu fmt=%llx", (uint32_t)A2, (uint32_t)A3, (unsigned long long)dur, (unsigned long long)fmt);
     uint32_t want = (uint32_t)(dur * RATE / 10000000ull);
     wa.frames = want < RATE / 20 ? RATE / 20 : want > RATE ? RATE : want;
     wa.channels = fmt ? (uint32_t)LD16(fmt + 2) : 2;
@@ -888,30 +889,33 @@ static void ac_init(CPU* c)
     host_log("[wasapi] stream: %u ch, %u bit, %u frame buffer", wa.channels, wa.bits, wa.frames);
     RET(0);
 }
-static void ac_buffer_size(CPU* c) { if (A2) ST32(A2, wa.frames); RET(0); }
-static void ac_latency(CPU* c) { if (A2) ST64(A2, 100000); RET(0); }
-static void ac_padding(CPU* c) { if (A2) ST32(A2, wa_padding()); RET(0); }
-static void ac_supported(CPU* c) { if (A4) STP(A4, 0); RET(0); }
-static void ac_mix_format(CPU* c) { uint64_t f = g_alloc(40); wa_format(f); if (A2) STP(A2, f); RET(0); }
-static void ac_period(CPU* c) { if (A2) ST64(A2, 100000); if (A3) ST64(A3, 30000); RET(0); }
+static void ac_buffer_size(CPU* c) { ADBG("[adbg] GetBufferSize -> %u", wa.frames); if (A2) ST32(A2, wa.frames); RET(0); }
+static void ac_latency(CPU* c) { ADBG("[adbg] GetStreamLatency -> 100000"); if (A2) ST64(A2, 100000); RET(0); }
+static void ac_padding(CPU* c) { if (A2) ST32(A2, wa_padding()); ADBG("[adbg] GetCurrentPadding -> %u", (uint32_t)(A2 ? LD32(A2) : 0)); RET(0); }
+static void ac_supported(CPU* c) { ADBG("[adbg] IsFormatSupported mode=%u fmt=%llx", (uint32_t)A2, (unsigned long long)A3); if (A4) STP(A4, 0); RET(0); }
+static void ac_mix_format(CPU* c) { uint64_t f = g_alloc(40); wa_format(f); if (A2) STP(A2, f); ADBG("[adbg] GetMixFormat -> %llx", (unsigned long long)f); RET(0); }
+static void ac_period(CPU* c) { ADBG("[adbg] GetDevicePeriod"); if (A2) ST64(A2, 100000); if (A3) ST64(A3, 30000); RET(0); }
 static void ac_start(CPU* c)
 {
+    ADBG("[adbg] IAudioClient::Start");
     wa.started = 1;
     if (!wa.ticker) { wa.ticker = 1; sched_create(rt_dyn_thunk(wa_thread, "wasapi_period"), 0, 0); }
     RET(0);
 }
-static void ac_stop(CPU* c) { wa.started = 0; RET(0); }
-static void ac_event(CPU* c) { wa.event = A2; RET(0); }
+static void ac_stop(CPU* c) { ADBG("[adbg] IAudioClient::Stop"); wa.started = 0; RET(0); }
+static void ac_event(CPU* c) { ADBG("[adbg] SetEventHandle %llx", (unsigned long long)A2); wa.event = A2; RET(0); }
 static void ac_service(CPU* c)
 {
     ComKind* k = iid_eq(A2, IID_RenderClient[0]) ? &K_RenderClient : iid_eq(A2, IID_AudioClock[0]) ? &K_AudioClock
                : iid_eq(A2, IID_SimpleVolume[0]) ? &K_Volume : iid_eq(A2, IID_SimpleVolume[1]) ? &K_StreamVolume : NULL;
     if (A3) STP(A3, k ? com_new(k, NULL, 0) : 0);
+    ADBG("[adbg] GetService(%s) -> %s", k ? k->name : "??", k ? "ok" : "0x80004002");
     RET(k ? 0 : 0x80004002);
 }
 static void rc_get(CPU* c)
 {
     uint32_t n = (uint32_t)A2;
+    ADBG("[adbg] IAudioRenderClient::GetBuffer(%u) pad=%u", n, wa_padding());
     if (n > wa.frames - wa_padding()) { if (A3) STP(A3, 0); RET(0x88890006); return; }
     if (A3) STP(A3, wa.staging);
     RET(0);

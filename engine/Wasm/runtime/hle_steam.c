@@ -3,7 +3,7 @@
 #include <string.h>
 #include <time.h>
 
-static int is_classic(void);
+int is_classic(void);
 
 /* steam_api: games that use the SteamInternal_* interfaces (UE4 and later) run as if Steam weren't there; older ones
    (the classic accessors below) get an offline Steam. RestartAppIfNecessary must say no, or the game quits to
@@ -14,12 +14,25 @@ HLE(SteamAPI_InitSafe) { RET(is_classic()); }
 HLE(SteamAPI_InitFlat) { RET(1); }
 HLE(SteamAPI_Shutdown) { RET(0); }
 HLE(SteamAPI_RunCallbacks) { RET(0); }
+
+/* Steam's manual-dispatch API is available to games that dynamically resolve
+   these exports. There is no Steam client in the browser, so there are never
+   callbacks or asynchronous call results to dispatch. A false result means
+   the output structures are not populated and must not be consumed. */
+HLE(SteamAPI_ManualDispatch_Init) { RET(0); }
+HLE(SteamAPI_ManualDispatch_RunFrame) { RET(0); }
+HLE(SteamAPI_ManualDispatch_GetNextCallback) { RET(0); }
+HLE(SteamAPI_ManualDispatch_FreeLastCallback) { RET(0); }
+HLE(SteamAPI_ManualDispatch_GetAPICallResult) { RET(0); }
 HLE(SteamAPI_RegisterCallback) { RET(0); }
 HLE(SteamAPI_UnregisterCallback) { RET(0); }
 HLE(SteamAPI_RegisterCallResult) { RET(0); }
 HLE(SteamAPI_UnregisterCallResult) { RET(0); }
 HLE(SteamAPI_GetHSteamUser) { RET(is_classic()); }
 HLE(SteamAPI_GetHSteamPipe) { RET(is_classic()); }
+/* the pre-SteamAPI names the same DLL still exports by ordinal 1-2 */
+HLE(GetHSteamUser) { RET(is_classic()); }
+HLE(GetHSteamPipe) { RET(is_classic()); }
 HLE(SteamAPI_IsSteamRunning) { RET(is_classic()); }
 HLE(SteamInternal_ContextInit) { RET(0); }
 HLE(SteamInternal_CreateInterface) { RET(0); }
@@ -56,8 +69,23 @@ static const char* const if_names[IF_COUNT] = { "ISteamUser", "ISteamFriends", "
 static uint64_t objs[IF_COUNT];
 static int classic = -1;
 
+/* versions hle_steam.c's slot layout is valid for; the interfaces below have
+   had these slots at the same index since before the oldest version here */
+static int iface_version_ok(const char* iface, int version)
+{
+    /* The offline layer models only a few slots, and they have held the same
+       meaning in every SDK version that ships these interfaces (GetHSteamUser,
+       GetSteamID, GetPersonaName, GetConnectedUniverse, GetAppID, the BIs*
+       questions, GetCurrentGameLanguage). Anything newer than the version this
+       file was written against is refused so a game cannot call a slot whose
+       meaning moved. */
+    (void)iface;
+    (void)version;
+    return version == 0 || version <= 20;
+}
+
 /* the game imports the accessors from steam_api (rather than only the runtime offering them) */
-static int is_classic(void)
+int is_classic(void)
 {
     if (classic < 0) {
         classic = 0;
@@ -82,14 +110,18 @@ static uint64_t sarg(CPU* c, int i)
     return i == 1 ? A2 : i == 2 ? A3 : i == 3 ? A4 : ARG(i + 1);
 }
 
-static void slot_call(CPU* c, int n)
+static uint64_t slot_call_value(CPU* c, int k, int n)
 {
-    uint64_t self = RT_G32 ? HLE32_ECX(c) : A1, r = 0;
-    int k = 0;
-    while (k < IF_COUNT && objs[k] != self) k++;
+    /* A vtable slot on x86 is thiscall: the interface is in ecx (HLE32_ECX).
+       A flat wrapper (k < 0) is stdcall with the interface as its first stack
+       argument (A1), on x86 as on x64. */
+    uint64_t self = (RT_G32 && k >= 0) ? HLE32_ECX(c) : A1, r = 0;
+    int found = -1;
+    for (int i = 0; i < IF_COUNT; i++) if (objs[i] == self) found = i;
+    if (found < 0) found = k; /* called through a flat wrapper: this is the interface */
     static uint64_t player, country, english;
     if (!player) { player = gstr("Player"); country = gstr("US"); english = gstr("english"); }
-    switch (k) {
+    switch (found) {
     case IF_USER:
         if (n == 0) r = 1;                                  /* GetHSteamUser; BLoggedOn (1) stays false */
         if (n == 2) {                                       /* GetSteamID: a CSteamID through a hidden pointer */
@@ -115,10 +147,15 @@ static void slot_call(CPU* c, int n)
     static int dbg = -1;
     static uint8_t said[IF_COUNT + 1][NSLOTS];
     if (dbg < 0) dbg = host_query_flag("steamdebug");
-    if (dbg && !said[k][n]++)
-        host_log("[steam] %s slot %d -> %llx (from %llx)", k < IF_COUNT ? if_names[k] : "unknown interface", n, (unsigned long long)r,
-                 (unsigned long long)(RT_G32 ? LD32(HLE32_ESP(c)) : LD64(R(4))));
-    RET(r);
+    if (dbg && !said[found][n]++)
+        host_log("[steam] %s slot %d -> %llx (from %llx)", found < IF_COUNT ? if_names[found] : "unknown interface", n,
+                 (unsigned long long)r, (unsigned long long)(RT_G32 ? LD32(HLE32_ESP(c)) : LD64(R(4))));
+    return r;
+}
+
+static uint64_t slot_call(CPU* c, int n)
+{
+    RET(slot_call_value(c, -1, n));
 }
 
 static void s0(CPU* c) { slot_call(c, 0); }
@@ -261,6 +298,74 @@ static uint64_t iface(int k)
         objs[k] = o;
     }
     return objs[k];
+}
+
+/* The generated file (tools/generate_steam_exports.py) calls these for versioned
+   accessors and flat wrappers; hle_steam.c owns the interface objects and the
+   method slots, so both stay in one place. */
+static uint64_t slot_call_ret(CPU* c, int k, int n);
+
+/* Slot tables for the flat wrappers: method name -> vtable index, for the slots
+   hle_steam.c implements. The generated flat wrappers use the same numbers, so
+   a game using the export and one using the vtable cannot disagree. */
+static const struct { const char* iface; const char* method; int slot; } steam_slots[] = {
+    {"ISteamUser", "GetHSteamUser", 0},
+    {"ISteamUser", "GetSteamID", 2},
+    {"ISteamFriends", "GetPersonaName", 0},
+    {"ISteamUtils", "GetConnectedUniverse", 2},
+    {"ISteamUtils", "GetServerRealTime", 3},
+    {"ISteamUtils", "GetIPCountry", 4},
+    {"ISteamUtils", "GetCurrentBatteryPower", 8},
+    {"ISteamUtils", "GetAppID", 9},
+    {"ISteamApps", "BIsSubscribed", 0},
+    {"ISteamApps", "BIsSubscribedApp", 6},
+    {"ISteamApps", "BIsDlcInstalled", 7},
+    {"ISteamApps", "GetCurrentGameLanguage", 4},
+    {"ISteamApps", "GetAvailableGameLanguages", 5},
+};
+
+static int steam_method_slot(const char* iface, const char* method, int* slot)
+{
+    for (size_t i = 0; i < sizeof steam_slots / sizeof *steam_slots; i++)
+        if (!strcmp(steam_slots[i].iface, iface) && !strcmp(steam_slots[i].method, method)) {
+            *slot = steam_slots[i].slot;
+            return 1;
+        }
+    return 0;
+}
+
+/* The vtable of an emulated interface, or 0 when this build does not emulate it.
+   The interface's version (from the accessor's name) must match the layout
+   hle_steam.c was written for, or the object is refused. */
+uint64_t steam_iface(const char* iname, int version)
+{
+    int k = -1;
+    for (int i = 0; i < IF_COUNT; i++)
+        if (!strcmp(if_names[i], iname)) k = i;
+    if (k < 0) return 0;
+    if (version > 0 && !iface_version_ok(iname, version)) return 0;
+    return iface(k);
+}
+
+/* Flat wrapper for one ISteam... method: dispatch the same slot the interface
+   vtable would call, so a game using the flat exports and one using the vtable
+   cannot disagree. */
+uint64_t steam_iface_method(const char* iface, const char* method, CPU* c)
+{
+    int n = -1;
+    if (!steam_method_slot(iface, method, &n)) return 0;
+    /* The generated wrapper passes the real arguments in A1..A4/ARG(n); slot_call
+       only reads what its implementation needs, so it ignores extra ones. */
+    return slot_call_ret(c, -1, n);
+}
+
+/* slot_call returns through RET(); this variant returns the value so a generated
+   wrapper can pass it on (x86 guests see it in eax either way). */
+static uint64_t slot_call_ret(CPU* c, int k, int n)
+{
+    uint64_t r = slot_call_value(c, k, n);
+    RET(r);
+    return r;
 }
 
 HLE(SteamUser) { RET(iface(IF_USER)); }

@@ -53,6 +53,23 @@ OFFLINE_INTERFACES = {
     "ISteamScreenshots",
     "ISteamHTTP",
     "ISteamUGC",
+    "ISteamClient",
+    "ISteamInput",
+    "ISteamController",
+    "ISteamMusic",
+    "ISteamMusicRemote",
+    "ISteamHTMLSurface",
+    "ISteamInventory",
+    "ISteamVideo",
+    "ISteamParentalSettings",
+    "ISteamParties",
+    "ISteamRemotePlay",
+    "ISteamNetworkingUtils",
+    "ISteamNetworkingMessages",
+    "ISteamNetworkingSockets",
+    "ISteamGameServer",
+    "ISteamGameServerStats",
+    "ISteamTimeline",
 }
 
 # Structure helpers whose guest struct layout the runtime cannot lay out; the

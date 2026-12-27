@@ -1521,8 +1521,32 @@ void rt_movs(CPU* c, int n, int rep)
 void rt_stos(CPU* c, int n, int rep)
 {
     uint64_t cnt = rep ? R(1) : 1;
-    if (n == 1 && !c->df) { if (cnt) memset(G2H(R(7)), (int)(uint8_t)R(0), (size_t)cnt); R(7) += cnt; }
-    else for (uint64_t i = 0; i < cnt; i++) { stn(R(7), accn(c, n), n); R(7) += c->df ? -n : n; }
+    if (n == 1 && !c->df) {
+        if (cnt) memset(G2H(R(7)), (int)(uint8_t)R(0), (size_t)cnt);
+        R(7) += cnt;
+    }
+#if !defined(UEW_THREADS)
+    else if (!c->df && n > 1 && n <= 8 && cnt <= (uint64_t)((size_t)-1) / (size_t)n) {
+        /* Non-overlapping doubling copies replicate STOSW/STOSD/STOSQ's element pattern in O(log count) calls.
+           Keep the scalar path for threaded builds so guest stores retain the runtime's volatile ordering. */
+        size_t total = (size_t)cnt * (size_t)n;
+        if (total) {
+            uint64_t dst = R(7);
+            stn(dst, accn(c, n), n);
+            uint8_t* p = G2H(dst);
+            size_t done = (size_t)n;
+            while (done < total) {
+                size_t chunk = done < total - done ? done : total - done;
+                memcpy(p + done, p, chunk);
+                done += chunk;
+            }
+        }
+        R(7) += (uint64_t)total;
+    }
+#endif
+    else {
+        for (uint64_t i = 0; i < cnt; i++) { stn(R(7), accn(c, n), n); R(7) += c->df ? -n : n; }
+    }
     if (rep) R(1) = 0;
 }
 

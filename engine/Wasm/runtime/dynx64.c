@@ -190,11 +190,29 @@ static uint64_t pop64(DX* d) { uint64_t v = LD64(d->c->r[4]); d->c->r[4] += 8; r
    that the code returned to directly. Mono's trampolines do that: a specific trampoline calls the generic one, which
    drops that return address and jumps into the method it just compiled, and the method's ret then goes straight back
    to whoever called the specific trampoline. The frames in between are unwound like the guest's stack was */
-/* the last events (entries into generated code, calls out of it), printed with the thread dump (uew_threads) */
+/* Optional call history for crash diagnostics. The register snapshot is expensive on a hot call path,
+   so keep it only when ?dynring=1 is explicitly requested. */
 static struct { uint64_t at, to, a, b, c8, d9, sp; int depth; } dring[128];
 static unsigned dring_n;
-static void dnote(uint64_t at, uint64_t to, CPU* c, int depth)
+static int dynring = -1;
+static inline int dynring_enabled(void)
 {
+#ifdef UEW_THREADS
+    int value = __atomic_load_n(&dynring, __ATOMIC_RELAXED);
+    if (value < 0) {
+        int wanted = host_query_flag("dynring"), expected = -1;
+        if (__atomic_compare_exchange_n(&dynring, &expected, wanted, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) value = wanted;
+        else value = expected;
+    }
+    return value;
+#else
+    if (dynring < 0) dynring = host_query_flag("dynring");
+    return dynring;
+#endif
+}
+static inline void dnote(uint64_t at, uint64_t to, CPU* c, int depth)
+{
+    if (!dynring_enabled()) return;
     unsigned k = dring_n++ & 127;
     dring[k].at = at; dring[k].to = to; dring[k].a = c->r[1]; dring[k].b = c->r[2]; dring[k].c8 = c->r[8]; dring[k].d9 = c->r[9];
     dring[k].sp = c->r[4]; dring[k].depth = depth;
@@ -284,9 +302,12 @@ static int do_call(DX* d, uint64_t target)
                                       (unsigned long long)target, (unsigned long long)d->c->r[1], (unsigned long long)d->c->r[2],
                                       (unsigned long long)d->c->r[8], (unsigned long long)d->c->r[9]);
         dnote(d->ip - 5, target, d->c, d->depth);
-        int pm = rt_prof_mode(0);
+        /* rt_prof_mode only measures generated-code time for ?hleprof=1. Skip both cross-runtime calls otherwise. */
+        int pm = 0;
+        int profiling = dyn_profile_enabled();
+        if (profiling) pm = rt_prof_mode(0);
         rt_call(d->c, target);
-        rt_prof_mode(pm);
+        if (profiling) rt_prof_mode(pm);
         return GOON;
     }
     int r = dyn_run(d->c, target, d->depth + 1, d);
@@ -1118,6 +1139,23 @@ static int op_0f(DX* d, uint64_t at, uint8_t op, int sz)
 }
 
 static int dyn_run_body(CPU* c, DX* d, uint64_t ip, int depth, DX* parent);
+/* Profiling data is diagnostic-only. Avoid updating counters on every dynamic-code frame when profiling is off. */
+static int dyn_profile = -1;
+static inline int dyn_profile_enabled(void)
+{
+#ifdef UEW_THREADS
+    int value = __atomic_load_n(&dyn_profile, __ATOMIC_RELAXED);
+    if (value < 0) {
+        int wanted = host_query_flag("hleprof"), expected = -1;
+        if (__atomic_compare_exchange_n(&dyn_profile, &expected, wanted, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) value = wanted;
+        else value = expected;
+    }
+    return value;
+#else
+    if (dyn_profile < 0) dyn_profile = host_query_flag("hleprof");
+    return dyn_profile;
+#endif
+}
 /* ?dynhot=1: instructions run per generated function, so the hot C# methods can be found (uew_dynhot() prints the
    top ones by name, through Mono, the next time generated code is entered) */
 uint64_t dyn_interp_n;                /* instructions the interpreter ran (?hleprof=1 reports them) */
@@ -1182,7 +1220,7 @@ static int dyn_run(CPU* c, uint64_t ip, int depth, DX* parent)
     int r = dyn_run_body(c, &d0, ip, depth, parent);
     *top = d0.below;
     if (hot_on) hot_add(ip, d0.n);
-    dyn_interp_n += d0.n;
+    if (dyn_profile_enabled()) dyn_interp_n += d0.n;
     return r;
 }
 /* the interpreted call chain of the thread running on c: each frame's function and where it is now */
